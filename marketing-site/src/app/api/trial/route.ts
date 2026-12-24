@@ -334,7 +334,7 @@ export async function POST(request: NextRequest) {
         // Express not up, SQLite already handled
       }
 
-      const loginUrl = "https://srv2150597.hstgr.cloud/login";
+      const loginUrl = "https://app.aurashinecrm.com/login";
 
       // Automated Welcome & Credentials Email to User via Resend
       const apiKey = process.env.RESEND_API_KEY;
