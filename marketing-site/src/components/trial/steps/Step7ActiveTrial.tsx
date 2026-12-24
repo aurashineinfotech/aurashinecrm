@@ -77,7 +77,7 @@ export function Step7ActiveTrial({
                 rel="noopener noreferrer"
                 className="font-bold text-[#FFD56B] underline flex items-center gap-1 hover:text-white"
               >
-                srv2150597.hstgr.cloud/login
+                app.aurashinecrm.com/login
                 <ExternalLink className="h-3 w-3" />
               </a>
             </div>
