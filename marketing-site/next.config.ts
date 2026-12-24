@@ -16,11 +16,6 @@ const nextConfig: NextConfig = {
         statusCode: 301,
       },
       {
-        source: "/login",
-        destination: "https://srv2150597.hstgr.cloud/login",
-        permanent: false,
-      },
-      {
         source: "/tools",
         destination: "/calculators",
         permanent: true,
