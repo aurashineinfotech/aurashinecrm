@@ -16,6 +16,11 @@ const nextConfig: NextConfig = {
         statusCode: 301,
       },
       {
+        source: "/login",
+        destination: "https://app.aurashinecrm.com/login",
+        permanent: false,
+      },
+      {
         source: "/tools",
         destination: "/calculators",
         permanent: true,
