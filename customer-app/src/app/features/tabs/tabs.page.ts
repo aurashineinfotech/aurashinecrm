@@ -1,0 +1,1197 @@
+import { Component, HostListener, OnDestroy, signal } from "@angular/core";
+import { NavigationEnd, Router, RouterLink, RouterLinkActive } from "@angular/router";
+import { filter, Subscription } from "rxjs";
+import { AlertController, IonButton, IonIcon, IonLabel, IonTabBar, IonTabButton, IonTabs } from "@ionic/angular/standalone";
+import { addIcons } from "ionicons";
+import { calendarOutline, chevronBackOutline, chevronForwardOutline, closeOutline, cloudOfflineOutline, compassOutline, exitOutline, fingerPrintOutline, giftOutline, homeOutline, locationOutline, lockClosedOutline, logInOutline, logOutOutline, menuOutline, notificationsOutline, personCircleOutline, personOutline, pricetagOutline, ribbonOutline, searchOutline, settingsOutline, sparklesOutline } from "ionicons/icons";
+import { AuthService } from "../../core/auth.service";
+import { MarketplaceService } from "../../core/marketplace.service";
+
+@Component({
+  standalone: true,
+  imports: [RouterLink, RouterLinkActive, IonButton, IonTabs, IonTabBar, IonTabButton, IonIcon, IonLabel],
+  template: `
+    @if (auth.biometricLocked()) {
+      <section class="biometric-gate" aria-label="Biometric verification required">
+        <div class="biometric-panel">
+          <span class="gate-icon"><ion-icon name="finger-print-outline"></ion-icon></span>
+          <h1>Verify to open Aura Shine</h1>
+          @if (auth.error()) {
+            <p class="gate-error">{{ auth.error() }}</p>
+          }
+          <ion-button expand="block" class="primary-gradient" (click)="unlock()" [disabled]="auth.loading()">
+            <ion-icon name="lock-closed-outline" slot="start"></ion-icon>
+            Verify with biometric
+          </ion-button>
+          <ion-button expand="block" fill="clear" (click)="logout()" [disabled]="auth.loading()">Use another account</ion-button>
+        </div>
+      </section>
+    }
+    @if (salonModeActive()) {
+      <header class="salon-mode-header" aria-label="My Salon mode">
+        <div class="salon-mode-title">
+          <ion-icon name="sparkles-outline"></ion-icon>
+          <strong>My Salon Mode</strong>
+        </div>
+        <div class="salon-mode-actions">
+          @if (!onSalonDashboard()) {
+            <button type="button" class="salon-mode-back" (click)="goToSalon()">
+              <ion-icon name="chevron-back-outline" aria-hidden="true"></ion-icon>
+              Salon
+            </button>
+          }
+          <button type="button" class="salon-mode-exit" (click)="exitSalonMode()" aria-label="Exit My Salon">
+            <ion-icon name="exit-outline" aria-hidden="true"></ion-icon>
+          </button>
+        </div>
+      </header>
+    }
+    @if (marketplace.offline() && !salonModeActive()) {
+      <aside class="offline-banner" role="status" aria-live="polite">
+        <ion-icon name="cloud-offline-outline" aria-hidden="true"></ion-icon>
+        <span>You're offline — some features may be unavailable.</span>
+      </aside>
+    }
+    <header class="mobile-topbar" [class.salon-mode-hidden]="salonModeActive() || supportSubflowActive()" [class.offline-active]="marketplace.offline()" aria-label="Customer app quick header">
+      <a class="mobile-brand" routerLink="/tabs/home" (click)="closeMenu()">
+        <img class="brand-mark" src="assets/icons/icon.svg" alt="" aria-hidden="true" />
+        <span>
+          <strong>Aura Shine</strong>
+          <small>{{ locationLabel() }}</small>
+        </span>
+      </a>
+      <div class="mobile-topbar-actions">
+        <a class="mobile-icon-link" routerLink="/notifications" aria-label="Open notifications">
+          <ion-icon name="notifications-outline"></ion-icon>
+        </a>
+        <button type="button" class="mobile-icon-link" aria-label="Open menu" (click)="toggleMenu()">
+          <ion-icon [name]="menuOpen() ? 'close-outline' : 'menu-outline'"></ion-icon>
+        </button>
+      </div>
+    </header>
+    @if (menuOpen() && !salonModeActive() && !supportSubflowActive()) {
+      <button type="button" class="mobile-menu-backdrop" aria-label="Close menu" (click)="closeMenu()"></button>
+      <section class="mobile-menu-sheet" aria-label="Customer app menu">
+        <div class="menu-sheet-head">
+          <div>
+            <p class="menu-kicker">Aura customer app</p>
+            <h2>{{ auth.isAuthenticated() ? 'Your account' : 'Welcome back' }}</h2>
+          </div>
+          @if (auth.isAuthenticated()) {
+            <button type="button" class="menu-auth-button" (click)="logoutAndClose()">
+              <ion-icon name="log-out-outline"></ion-icon>
+              Logout
+            </button>
+          } @else {
+            <a class="menu-auth-button" routerLink="/login" (click)="closeMenu()">
+              <ion-icon name="log-in-outline"></ion-icon>
+              Login
+            </a>
+          }
+        </div>
+        @if (auth.isAuthenticated()) {
+          <article class="menu-profile-card">
+            <span class="menu-avatar">{{ customerInitial() }}</span>
+            <div>
+              <strong>{{ customerName() }}</strong>
+              <small>{{ customerTierLabel() }} · {{ customerPointsLabel() }}</small>
+            </div>
+            <a routerLink="/tabs/profile" (click)="closeMenu()">Open</a>
+          </article>
+        }
+        <div class="menu-highlight-grid">
+          <a [routerLink]="mySalonHref()" (click)="closeMenu()"><ion-icon name="sparkles-outline"></ion-icon><span>My Salon</span></a>
+          <a routerLink="/tabs/home" (click)="closeMenu()"><ion-icon name="home-outline"></ion-icon><span>Home</span></a>
+          <a routerLink="/tabs/search" (click)="closeMenu()"><ion-icon name="compass-outline"></ion-icon><span>Explore</span></a>
+          <a routerLink="/tabs/profile" (click)="closeMenu()"><ion-icon name="person-outline"></ion-icon><span>Profile</span></a>
+        </div>
+        <div class="menu-insight-strip">
+          <article><span>Mode</span><strong>{{ auth.isAuthenticated() ? 'Member' : 'Guest' }}</strong></article>
+          <article><span>Tab</span><strong>Home</strong></article>
+          <article><span>Quick</span><strong>Explore</strong></article>
+        </div>
+        <nav class="mobile-menu-list">
+          <a [routerLink]="mySalonHref()" (click)="closeMenu()"><span>My Salon</span><ion-icon name="chevron-forward-outline"></ion-icon></a>
+          <a routerLink="/tabs/home" (click)="closeMenu()"><span>Home</span><ion-icon name="chevron-forward-outline"></ion-icon></a>
+          <a routerLink="/tabs/search" (click)="closeMenu()"><span>Discover salons</span><ion-icon name="chevron-forward-outline"></ion-icon></a>
+          <a routerLink="/tabs/consultation" (click)="closeMenu()"><span>Live consultation</span><ion-icon name="chevron-forward-outline"></ion-icon></a>
+          <a routerLink="/tabs/profile" (click)="closeMenu()"><span>Account, bookings & settings</span><ion-icon name="chevron-forward-outline"></ion-icon></a>
+        </nav>
+      </section>
+    }
+    <nav class="web-nav" [class.salon-mode-hidden]="salonModeActive() || supportSubflowActive()" [class.offline-active]="marketplace.offline()" aria-label="Customer app navigation">
+      <a class="brand" routerLink="/tabs/home">
+        <img class="brand-mark" src="assets/icons/icon.svg" alt="" aria-hidden="true" />
+        <span class="brand-copy">
+          <strong>Aura Shine</strong>
+        </span>
+      </a>
+      <div class="nav-links">
+        <a [routerLink]="mySalonHref()" routerLinkActive="active">My Salon</a>
+        <a routerLink="/tabs/home" routerLinkActive="active" [routerLinkActiveOptions]="{ exact: true }">Home</a>
+        <a routerLink="/tabs/search" routerLinkActive="active">Explore</a>
+        <a routerLink="/tabs/consultation" routerLinkActive="active">Consult</a>
+        <a routerLink="/tabs/offers" routerLinkActive="active">Offers</a>
+        <a routerLink="/tabs/profile" routerLinkActive="active">Profile</a>
+      </div>
+      <div class="nav-actions" aria-label="Customer quick actions">
+        <a class="location-chip" routerLink="/search" [queryParams]="{ nearMe: true, map: true, filter: 'nearest', sort: 'distance' }">
+          <ion-icon name="location-outline"></ion-icon>
+          {{ locationLabel() }}
+        </a>
+        @if (auth.isAuthenticated()) {
+          <button type="button" class="location-chip" (click)="logout()">
+            <ion-icon name="log-out-outline"></ion-icon>
+            Logout
+          </button>
+        } @else {
+          <a class="location-chip" routerLink="/login">
+            <ion-icon name="log-in-outline"></ion-icon>
+            Login
+          </a>
+        }
+        <a class="icon-link" routerLink="/notifications" aria-label="Open notifications">
+          <ion-icon name="notifications-outline"></ion-icon>
+          <span class="nav-badge" aria-hidden="true"></span>
+        </a>
+        <a class="icon-link" routerLink="/tabs/profile" aria-label="Open profile">
+          <ion-icon name="person-circle-outline"></ion-icon>
+        </a>
+      </div>
+    </nav>
+    <ion-tabs [class.salon-mode-active]="salonModeActive()" [class.offline-active]="marketplace.offline()" [class.with-bottom-nav]="bottomNavVisible()">
+      @if (bottomNavVisible()) {
+      <ion-tab-bar slot="bottom">
+        <ion-tab-button tab="home" href="/tabs/home" (click)="handleBottomNav($event, '/tabs/home')">
+          <ion-icon name="home-outline"></ion-icon>
+          <ion-label>Home</ion-label>
+        </ion-tab-button>
+        <ion-tab-button tab="search" href="/tabs/search" (click)="handleBottomNav($event, '/tabs/search')">
+          <ion-icon name="compass-outline"></ion-icon>
+          <ion-label>Explore</ion-label>
+        </ion-tab-button>
+        <ion-tab-button tab="bookings" href="/tabs/bookings" (click)="handleBottomNav($event, '/tabs/bookings')">
+          <ion-icon name="calendar-outline"></ion-icon>
+          <ion-label>Bookings</ion-label>
+        </ion-tab-button>
+        <ion-tab-button class="salon-toggle-tab" tab="my-salon" href="/tabs/my-salon" (ionTabButtonClick)="onSalonTabSelect($event)" (click)="handleSalonToggleClick($event)" (pointerdown)="startSalonToggle($event)" (pointerup)="finishSalonToggle($event)" (pointercancel)="cancelSalonToggle()">
+          <span class="salon-toggle-track" aria-hidden="true">
+            <span class="salon-toggle-knob"><ion-icon name="sparkles-outline"></ion-icon></span>
+          </span>
+          <ion-label>My Salon</ion-label>
+        </ion-tab-button>
+      </ion-tab-bar>
+      }
+    </ion-tabs>
+  `,
+  styles: [`
+    .mobile-topbar,
+    .mobile-brand,
+    .mobile-topbar-actions,
+    .mobile-menu-backdrop,
+    .mobile-menu-sheet,
+    .menu-sheet-head,
+    .menu-profile-card,
+    .menu-highlight-grid,
+    .menu-insight-strip,
+    .menu-highlight-grid a,
+    .mobile-menu-list a,
+    .menu-auth-button {
+      display: flex;
+      align-items: center;
+    }
+
+    .salon-mode-hidden {
+      display: none;
+    }
+
+    .salon-mode-header {
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      z-index: 50;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      min-height: 58px;
+      padding: 8px 14px;
+      border-bottom: 1px solid rgba(225, 214, 251, 0.72);
+      background: linear-gradient(180deg, rgba(225, 214, 251, 0.92), rgba(255, 255, 255, 0.96));
+      box-shadow: 0 8px 24px rgba(28, 28, 28, 0.08);
+      backdrop-filter: blur(18px);
+    }
+
+    .salon-mode-title {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      color: var(--text);
+      font-size: 0.98rem;
+    }
+
+    .salon-mode-title ion-icon {
+      color: #7c63df;
+      font-size: 1.15rem;
+    }
+
+    .salon-mode-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .salon-mode-back {
+      min-height: 36px;
+      padding: 0 14px;
+      border: 1px solid rgba(225, 214, 251, 0.82);
+      border-radius: 999px;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      color: #7C63DF;
+      background: #f4f0ff;
+      font-size: 0.84rem;
+      font-weight: 800;
+      cursor: pointer;
+    }
+
+    .salon-mode-back ion-icon {
+      font-size: 0.9rem;
+    }
+
+    .salon-mode-exit {
+      width: 44px;
+      min-height: 36px;
+      padding: 0;
+      border: 1px solid rgba(244, 63, 94, 0.24);
+      border-radius: 999px;
+      color: #F43F5E;
+      background: rgba(255, 255, 255, 0.82);
+      font-size: 0.84rem;
+      font-weight: 950;
+      cursor: pointer;
+    }
+
+    .salon-mode-exit ion-icon {
+      font-size: 1rem;
+    }
+
+    ion-tabs.salon-mode-active {
+      padding-top: 58px;
+    }
+
+    @media (max-width: 599px) {
+      ion-tab-bar {
+        position: fixed;
+        left: 10px;
+        right: 10px;
+        bottom: calc(6px + env(safe-area-inset-bottom));
+        width: auto;
+        height: calc(38px + env(safe-area-inset-bottom));
+        min-height: calc(38px + env(safe-area-inset-bottom));
+        margin: 0;
+        border-radius: 13px;
+        box-sizing: border-box;
+        overflow: hidden;
+      }
+    }
+
+    .mobile-topbar {
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      z-index: 40;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 12px 8px;
+      background: linear-gradient(180deg, rgba(255, 255, 255, 0.98), rgba(240, 235, 252, 0.92));
+      border-bottom: 1px solid rgba(124, 99, 223, 0.14);
+      backdrop-filter: blur(18px);
+    }
+
+    .offline-banner {
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      z-index: 55;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      min-height: 34px;
+      padding: 6px 12px;
+      color: #FFFFFF;
+      background: #B91C1C;
+      font-size: 0.84rem;
+      font-weight: 900;
+      text-align: center;
+    }
+
+    .offline-banner ion-icon {
+      font-size: 1.05rem;
+      flex: 0 0 auto;
+    }
+
+    .mobile-topbar.offline-active,
+    .web-nav.offline-active {
+      top: 34px;
+    }
+
+    ion-tabs.offline-active {
+      padding-top: 94px;
+    }
+
+    ion-tabs {
+      display: flex;
+      flex-direction: column;
+      min-height: 100vh;
+      padding-top: 60px;
+      box-sizing: border-box;
+    }
+
+    ion-tabs ion-router-outlet {
+      flex: 1 1 auto;
+    }
+
+    @media (max-width: 599px) {
+      ion-tabs {
+        touch-action: pan-y;
+      }
+    }
+
+    ion-tab-bar {
+      --background: var(--glass);
+      --border: 1px solid rgba(124, 99, 223, 0.16);
+      height: calc(40px + env(safe-area-inset-bottom));
+      min-height: calc(40px + env(safe-area-inset-bottom));
+      padding: 2px 6px calc(2px + env(safe-area-inset-bottom));
+      box-shadow: 0 -2px 8px rgba(28, 28, 28, 0.035);
+      backdrop-filter: blur(14px);
+    }
+
+    ion-tab-button {
+      --color: var(--muted);
+      --color-selected: var(--primary);
+      --ripple-color: rgba(124, 99, 223, 0.18);
+      min-width: 0;
+      min-height: 34px;
+      border-radius: 9px;
+      font-size: 0.68rem;
+      font-weight: 850;
+    }
+
+    ion-tab-button ion-icon {
+      padding: 2px 10px;
+      border-radius: 999px;
+      font-size: 0.96rem;
+      transition: background-color var(--motion-fast), color var(--motion-fast), box-shadow var(--motion-fast);
+    }
+
+    ion-tab-button.tab-selected ion-icon {
+      color: #ffffff;
+      background: var(--primary);
+      box-shadow: 0 4px 10px rgba(124, 99, 223, 0.18);
+    }
+
+    .salon-toggle-tab {
+      --padding-start: 2px;
+      --padding-end: 2px;
+    }
+
+    .salon-toggle-track {
+      width: 48px;
+      height: 18px;
+      display: inline-flex;
+      align-items: center;
+      padding: 2px;
+      border: 1px solid rgba(124, 99, 223, 0.22);
+      border-radius: 999px;
+      background: linear-gradient(135deg, rgba(255,255,255,0.92), rgba(240,235,252,0.96));
+      box-shadow: inset 0 1px 2px rgba(124,99,223,0.1), 0 4px 10px rgba(124,99,223,0.1);
+    }
+
+    .salon-toggle-knob {
+      width: 14px;
+      height: 14px;
+      display: grid;
+      place-items: center;
+      border-radius: 50%;
+      color: #ffffff;
+      background: linear-gradient(135deg, #8a74e6, #6b4fe6);
+      box-shadow: 0 3px 8px rgba(124,99,223,0.28);
+      transform: translateX(0);
+      transition: transform var(--motion-fast), box-shadow var(--motion-fast);
+    }
+
+    .salon-toggle-knob ion-icon {
+      padding: 0;
+      font-size: 0.62rem;
+      color: inherit;
+      background: transparent;
+      box-shadow: none;
+    }
+
+    .salon-toggle-tab:active .salon-toggle-knob,
+    .salon-toggle-tab.tab-selected .salon-toggle-knob {
+      transform: translateX(28px);
+      box-shadow: 0 4px 10px rgba(124,99,223,0.34);
+    }
+
+    @media (max-width: 1023px) {
+      .mobile-topbar {
+        display: none;
+      }
+
+      ion-tabs.with-bottom-nav {
+        padding-top: 0;
+        padding-bottom: calc(48px + env(safe-area-inset-bottom));
+      }
+
+      ion-tabs:not(.with-bottom-nav) {
+        padding-top: 0;
+        padding-bottom: 0;
+      }
+    }
+
+    @media (min-width: 1024px) {
+      .mobile-topbar,
+      .mobile-menu-backdrop,
+      .mobile-menu-sheet {
+        display: none;
+      }
+
+      ion-tabs {
+        padding-top: 0;
+      }
+    }
+
+    .mobile-brand {
+      gap: 10px;
+      min-width: 0;
+      color: var(--text);
+      text-decoration: none;
+    }
+
+    .mobile-brand span {
+      min-width: 0;
+      display: grid;
+      gap: 1px;
+    }
+
+    .mobile-brand strong {
+      color: var(--text);
+      font-size: 0.92rem;
+      line-height: 1.1;
+    }
+
+    .mobile-brand small {
+      color: var(--muted);
+      font-size: 0.80rem;
+      font-weight: 800;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .mobile-topbar-actions {
+      gap: 8px;
+    }
+
+    .mobile-icon-link {
+      width: 40px;
+      height: 40px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border: 1px solid rgba(17, 24, 39, 0.1);
+      border-radius: 999px;
+      color: var(--text);
+      background: var(--glass);
+      box-shadow: 0 8px 18px rgba(28, 28, 28, 0.08);
+    }
+
+    .mobile-menu-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 38;
+      border: 0;
+      background: rgba(20, 12, 5, 0.34);
+      backdrop-filter: blur(4px);
+    }
+
+    .mobile-menu-sheet {
+      position: fixed;
+      top: 56px;
+      left: 12px;
+      right: 12px;
+      bottom: calc(82px + env(safe-area-inset-bottom));
+      z-index: 39;
+      display: grid;
+      align-content: start;
+      gap: 14px;
+      padding: 16px;
+      border: 1px solid rgba(124, 99, 223, 0.24);
+      border-radius: 28px;
+      overflow: auto;
+      background: var(--glass-strong);
+      box-shadow: 0 24px 54px rgba(28, 28, 28, 0.14);
+    }
+
+    .menu-sheet-head {
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 10px;
+    }
+
+    .menu-kicker {
+      margin: 0 0 4px;
+      color: var(--primary);
+      font-size: 0.78rem;
+      font-weight: 950;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+    }
+
+    .menu-sheet-head h2 {
+      margin: 0;
+      color: var(--text);
+      font-size: 1.15rem;
+      letter-spacing: -0.03em;
+    }
+
+    .menu-auth-button {
+      gap: 6px;
+      min-height: 38px;
+      padding: 0 12px;
+      border: 1px solid rgba(124, 99, 223, 0.24);
+      border-radius: 999px;
+      color: var(--primary-2);
+      background: var(--glass);
+      font-weight: 900;
+      text-decoration: none;
+    }
+
+    .menu-highlight-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+    }
+
+    .menu-insight-strip {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px;
+    }
+
+    .menu-insight-strip article {
+      display: grid;
+      gap: 3px;
+      padding: 12px;
+      border: 1px solid rgba(124, 99, 223, 0.16);
+      border-radius: 16px;
+      background: var(--glass);
+    }
+
+    .menu-insight-strip span {
+      color: #a36d16;
+      font-size: 0.76rem;
+      font-weight: 950;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+    }
+
+    .menu-insight-strip strong {
+      color: var(--text);
+      font-size: 0.9rem;
+      line-height: 1.1;
+    }
+
+    .menu-profile-card {
+      gap: 12px;
+      justify-content: space-between;
+      padding: 12px;
+      border: 1px solid rgba(124, 99, 223, 0.2);
+      border-radius: 18px;
+      background: var(--glass);
+      box-shadow: 0 10px 24px rgba(28, 28, 28, 0.08);
+    }
+
+    .menu-avatar {
+      width: 40px;
+      height: 40px;
+      display: grid;
+      place-items: center;
+      border-radius: 14px;
+      color: #6e4810;
+      background: linear-gradient(145deg, var(--brand-600), var(--primary));
+      font-weight: 1000;
+      flex: 0 0 auto;
+    }
+
+    .menu-profile-card div {
+      min-width: 0;
+      display: grid;
+      gap: 2px;
+      flex: 1 1 auto;
+    }
+
+    .menu-profile-card strong,
+    .menu-profile-card small,
+    .menu-profile-card a {
+      color: var(--text);
+    }
+
+    .menu-profile-card small {
+      color: var(--muted);
+      font-weight: 800;
+    }
+
+    .menu-profile-card a {
+      text-decoration: none;
+      font-weight: 900;
+    }
+
+    .menu-highlight-grid a {
+      gap: 8px;
+      min-height: 52px;
+      padding: 0 12px;
+      border: 1px solid rgba(124, 99, 223, 0.18);
+      border-radius: 18px;
+      color: var(--text);
+      background: var(--glass);
+      text-decoration: none;
+      font-weight: 900;
+    }
+
+    .mobile-menu-list {
+      display: grid;
+      border-top: 1px solid rgba(124, 99, 223, 0.16);
+    }
+
+    .mobile-menu-list a {
+      justify-content: space-between;
+      gap: 10px;
+      min-height: 48px;
+      border-bottom: 1px solid rgba(124, 99, 223, 0.12);
+      color: var(--text);
+      text-decoration: none;
+      font-weight: 850;
+    }
+
+    .web-nav {
+      display: none;
+    }
+
+    .biometric-gate {
+      position: fixed;
+      inset: 0;
+      z-index: 4000;
+      display: grid;
+      place-items: center;
+      padding: 24px;
+      background: linear-gradient(180deg, rgba(231, 240, 248, 0.94), rgba(255, 255, 255, 0.98));
+      animation: aura-gate-fade 280ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+    }
+
+    .biometric-panel {
+      width: min(100%, 420px);
+      display: grid;
+      gap: 14px;
+      padding: 24px;
+      border: 1px solid rgba(17, 24, 39, 0.16);
+      border-radius: 24px;
+      background: var(--glass);
+      box-shadow: var(--shadow-card);
+      backdrop-filter: blur(18px);
+      animation: aura-gate-panel 420ms cubic-bezier(0.16, 1, 0.3, 1) both;
+    }
+
+    .gate-icon {
+      width: 58px;
+      height: 58px;
+      display: grid;
+      place-items: center;
+      border-radius: 20px;
+      color: var(--primary-2);
+      background: var(--aura-gold-soft);
+      font-size: 1.7rem;
+    }
+
+    .biometric-panel h1 {
+      margin: 0;
+      font-size: 1.85rem;
+      letter-spacing: 0;
+    }
+
+    .biometric-panel p {
+      margin: 0;
+      color: var(--muted);
+      line-height: 1.5;
+      font-weight: 800;
+    }
+
+    .gate-error {
+      padding: 12px 14px;
+      border: 1px solid rgba(225, 29, 72, 0.16);
+      border-radius: 16px;
+      color: #F43F5E;
+      background: var(--error-soft);
+    }
+
+    @media (min-width: 1024px) {
+      .mobile-topbar,
+      .mobile-menu-sheet {
+        display: none;
+      }
+
+      ion-tabs {
+        padding-top: 0;
+      }
+
+      .web-nav {
+        position: fixed;
+        top: 18px;
+        left: 50%;
+        z-index: 1000;
+        width: min(100% - 64px, 1360px);
+        min-height: 72px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 20px;
+        padding: 10px 12px 10px 18px;
+        border: 1px solid rgba(17, 24, 39, 0.14);
+        border-radius: 999px;
+        background: linear-gradient(135deg, rgba(255, 255, 255, 0.94), rgba(231, 240, 248, 0.84));
+        box-shadow: 0 18px 42px rgba(28, 28, 28, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.72);
+        backdrop-filter: blur(24px);
+        transform: translateX(-50%);
+        animation: aura-web-nav-in 520ms cubic-bezier(0.16, 1, 0.3, 1) both;
+      }
+
+      .brand,
+      .brand-copy,
+      .nav-links,
+      .nav-links a,
+      .nav-actions,
+      .location-chip,
+      .icon-link {
+        display: flex;
+        align-items: center;
+      }
+
+      .brand {
+        gap: 10px;
+        color: var(--text);
+        text-decoration: none;
+      }
+
+      .brand-mark {
+        width: 44px;
+        height: 44px;
+        border-radius: 15px;
+        box-shadow: 0 10px 24px rgba(124, 99, 223, 0.13);
+        transition: transform var(--motion-medium), box-shadow var(--motion-medium);
+      }
+
+      .brand-copy {
+        align-items: flex-start;
+        flex-direction: column;
+        gap: 1px;
+      }
+
+      .brand-copy strong {
+        font-size: 1.02rem;
+        letter-spacing: 0;
+      }
+
+      .brand-copy small {
+        color: var(--muted);
+        font-size: 0.82rem;
+        font-weight: 800;
+      }
+
+      .nav-links {
+        gap: 4px;
+        padding: 6px;
+        border: 1px solid var(--border);
+        border-radius: 999px;
+        background: rgba(240, 235, 252, 0.78);
+      }
+
+      .nav-links a {
+        min-height: 44px;
+        padding: 0 18px;
+        border-radius: 999px;
+        color: var(--muted);
+        font-weight: 900;
+        text-decoration: none;
+        transition: color var(--motion-fast), background var(--motion-fast), transform var(--motion-fast);
+      }
+
+      .nav-links a:hover {
+        color: var(--text);
+        background: var(--surface);
+        transform: translateY(-1px);
+      }
+
+      .nav-links a.active {
+        color: #FFFFFF;
+        background: linear-gradient(135deg, var(--brand-600), var(--primary));
+        box-shadow: 0 12px 26px rgba(124, 99, 223, 0.18);
+      }
+
+      .nav-actions {
+        gap: 8px;
+      }
+
+      .location-chip,
+      .icon-link {
+        min-height: 44px;
+        border: 1px solid var(--border);
+        color: var(--text);
+        background: var(--glass);
+        text-decoration: none;
+        transition: color var(--motion-fast), border-color var(--motion-fast), background var(--motion-fast), transform var(--motion-fast), box-shadow var(--motion-fast);
+      }
+
+      .location-chip {
+        gap: 7px;
+        padding: 0 14px;
+        border-radius: 999px;
+        font-size: 0.88rem;
+        font-weight: 900;
+      }
+
+      .icon-link {
+        position: relative;
+        width: 44px;
+        justify-content: center;
+        border-radius: 999px;
+        font-size: 1.18rem;
+      }
+
+      .nav-badge {
+        position: absolute;
+        top: 9px;
+        right: 9px;
+        width: 8px;
+        height: 8px;
+        border: 1px solid rgba(255, 255, 255, 0.92);
+        border-radius: 999px;
+        background: var(--primary);
+      }
+
+      .location-chip:hover,
+      .icon-link:hover {
+        border-color: rgba(124, 99, 223, 0.32);
+        color: var(--primary);
+        background: var(--surface);
+        transform: translateY(-2px);
+        box-shadow: 0 12px 24px rgba(28, 28, 28, 0.09);
+      }
+
+      .brand:hover .brand-mark {
+        transform: rotate(-3deg) scale(1.04);
+        box-shadow: 0 14px 30px rgba(28, 28, 28, 0.14);
+      }
+    }
+
+    @keyframes aura-web-nav-in {
+      from {
+        opacity: 0;
+        transform: translateX(-50%) translateY(-14px) scale(0.985);
+      }
+      to {
+        opacity: 1;
+        transform: translateX(-50%) translateY(0) scale(1);
+      }
+    }
+
+    @keyframes aura-gate-fade {
+      from {
+        opacity: 0;
+      }
+      to {
+        opacity: 1;
+      }
+    }
+
+    @keyframes aura-gate-panel {
+      from {
+        opacity: 0;
+        transform: translateY(16px) scale(0.98);
+      }
+      to {
+        opacity: 1;
+        transform: translateY(0) scale(1);
+      }
+    }
+  `]
+})
+export class TabsPage implements OnDestroy {
+  readonly locationLabel = signal(this.readLocationLabel());
+  readonly menuOpen = signal(false);
+  readonly currentUrl = signal(this.router.url);
+  private readonly mobileSwipeRoutes = ["/tabs/home", "/tabs/search", "/tabs/bookings", "/tabs/my-salon"];
+  private swipeStartX = 0;
+  private swipeStartY = 0;
+  private swipeStartRoute = "";
+  private swipeTracking = false;
+  private salonToggleStartX = 0;
+  private salonToggleStartY = 0;
+  private suppressSalonToggleClick = false;
+  private readonly routeSubscription: Subscription;
+
+  constructor(readonly auth: AuthService, private readonly router: Router, readonly marketplace: MarketplaceService, private readonly alerts: AlertController) {
+    addIcons({ compassOutline, homeOutline, searchOutline, sparklesOutline, calendarOutline, chevronBackOutline, ribbonOutline, personOutline, locationOutline, notificationsOutline, personCircleOutline, fingerPrintOutline, lockClosedOutline, pricetagOutline, menuOutline, closeOutline, logOutOutline, logInOutline, settingsOutline, giftOutline, chevronForwardOutline, cloudOfflineOutline, exitOutline });
+    this.routeSubscription = this.router.events.pipe(filter((event): event is NavigationEnd => event instanceof NavigationEnd)).subscribe(() => {
+      this.currentUrl.set(this.router.url);
+      if (this.supportSubflowActive()) this.closeMenu();
+      if (!this.marketplace.salonMode() || this.normalizeSwipeRoute(this.router.url) !== "/tabs/home") return;
+      const primary = this.marketplace.primarySalon();
+      if (!primary) return; // wait for primarySalon to load before redirecting
+      void this.router.navigateByUrl(this.mySalonHref(), { replaceUrl: true });
+    });
+  }
+
+  ngOnDestroy(): void {
+    this.routeSubscription.unsubscribe();
+  }
+
+
+  @HostListener("window:storage")
+  @HostListener("window:focus")
+  @HostListener("window:aura:customer-location-updated")
+  refreshLocationLabel() {
+    this.locationLabel.set(this.readLocationLabel());
+  }
+
+  @HostListener("window:touchstart", ["$event"])
+  startSwipe(event: TouchEvent) {
+    if (this.salonModeActive() || this.supportSubflowActive()) return;
+    if (!window.matchMedia("(max-width: 599px)").matches || event.touches.length !== 1) return;
+    const target = event.target as HTMLElement | null;
+    if (target?.closest("ion-tab-bar, button, a, input, textarea, select")) return;
+    this.swipeStartX = event.touches[0].clientX;
+    this.swipeStartY = event.touches[0].clientY;
+    this.swipeStartRoute = this.normalizeSwipeRoute(this.router.url);
+    this.swipeTracking = true;
+  }
+
+  @HostListener("window:touchmove", ["$event"])
+  moveSwipe(event: TouchEvent) {
+    if (!this.swipeTracking || event.touches.length !== 1) return;
+    const deltaX = event.touches[0].clientX - this.swipeStartX;
+    const deltaY = event.touches[0].clientY - this.swipeStartY;
+    if (Math.abs(deltaX) <= Math.abs(deltaY) || Math.abs(deltaX) < 8) return;
+    const index = this.mobileSwipeRoutes.indexOf(this.swipeStartRoute);
+    if (index < 0 || !this.mobileSwipeRoutes[index + (deltaX < 0 ? 1 : -1)]) return;
+    event.preventDefault();
+  }
+
+  @HostListener("window:touchend", ["$event"])
+  @HostListener("window:touchcancel", ["$event"])
+  finishSwipe(event: TouchEvent) {
+    if (!this.swipeTracking) return;
+    const deltaX = event.changedTouches[0]?.clientX - this.swipeStartX;
+    const deltaY = event.changedTouches[0]?.clientY - this.swipeStartY;
+    const startRoute = this.swipeStartRoute;
+    this.swipeTracking = false;
+    this.swipeStartX = 0;
+    this.swipeStartY = 0;
+    this.swipeStartRoute = "";
+    if (!deltaX || Math.abs(deltaX) < 64 || Math.abs(deltaX) <= Math.abs(deltaY)) return;
+    const index = this.mobileSwipeRoutes.indexOf(startRoute);
+    const nextRoute = this.mobileSwipeRoutes[index + (deltaX < 0 ? 1 : -1)];
+    if (nextRoute) void this.router.navigateByUrl(nextRoute);
+  }
+
+  private normalizeSwipeRoute(url: string): string {
+    return url.split(/[?#]/)[0].replace(/\/+$/, "");
+  }
+
+  salonModeActive(): boolean {
+    return this.marketplace.salonMode();
+  }
+
+  supportSubflowActive(): boolean {
+    const url = this.currentUrl();
+    return this.normalizeSwipeRoute(url) === "/tabs/support" && /(?:[?&])mode=booking(?:&|$)/.test(url) && /(?:[?&])bookingId=/.test(url);
+  }
+
+bottomNavVisible(): boolean {
+    if (this.supportSubflowActive()) return false;
+    const route = this.normalizeSwipeRoute(this.currentUrl());
+    // Always show bottom nav on /tabs/my-salon (has Exit button in salon-mode-header)
+    if (route === "/tabs/my-salon") return true;
+    if (this.salonModeActive()) return false;
+    return route === "/tabs/search" || route === "/tabs/my-salon" || route === "/tabs/my-salons" || route === "/tabs/home" || route === "/tabs/bookings" || route === "/tabs/profile";
+  }
+
+  onSalonDashboard(): boolean {
+    const route = this.normalizeSwipeRoute(this.router.url);
+    return route === "/tabs/my-salon" || route.startsWith("/my-salon/");
+  }
+
+  goToSalon(): void {
+    void this.router.navigateByUrl(this.mySalonHref());
+  }
+
+  async handleBottomNav(event: Event, targetUrl: string): Promise<void> {
+    const current = this.normalizeSwipeRoute(this.router.url);
+    const target = this.normalizeSwipeRoute(targetUrl);
+    if (target === "/tabs/my-salons") {
+      event.preventDefault();
+      event.stopPropagation();
+      if (this.marketplace.salonMode()) this.marketplace.exitSalonMode();
+      void this.router.navigateByUrl("/tabs/my-salons");
+      return;
+    }
+    const inMySalonSection = current === "/tabs/my-salon" || current.startsWith("/my-salon/");
+    const leavingMySalon = inMySalonSection && target !== "/tabs/my-salon" && !target.startsWith("/my-salon/");
+    if (leavingMySalon) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!(await this.confirmLeaveSalonMode())) return;
+      this.marketplace.exitSalonMode();
+      void this.router.navigateByUrl(targetUrl);
+      return;
+    }
+    const enteringMySalon = target === "/tabs/my-salon" || target.startsWith("/my-salon/");
+    if (!enteringMySalon) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (!this.marketplace.salonMode() && !(await this.marketplace.confirmSalonModeEntry())) return;
+    if (!this.marketplace.salonMode()) {
+      const primary = this.marketplace.primarySalon();
+      this.marketplace.enterSalonMode(primary ? { tenantId: primary.tenantId, branchId: primary.branchId, businessId: primary.businessId, businessName: primary.businessName } : null);
+    }
+    void this.router.navigateByUrl(this.mySalonHref());
+  }
+
+  async handleSalonToggleClick(event: Event): Promise<void> {
+    if (this.suppressSalonToggleClick) {
+      event.preventDefault();
+      event.stopPropagation();
+      this.suppressSalonToggleClick = false;
+      return;
+    }
+    await this.handleBottomNav(event, "/tabs/my-salon");
+  }
+
+  startSalonToggle(event: PointerEvent): void {
+    this.salonToggleStartX = event.clientX;
+    this.salonToggleStartY = event.clientY;
+  }
+
+  async finishSalonToggle(event: PointerEvent): Promise<void> {
+    const deltaX = event.clientX - this.salonToggleStartX;
+    const deltaY = Math.abs(event.clientY - this.salonToggleStartY);
+    if (deltaX < 22 || deltaY > 18) return;
+    this.suppressSalonToggleClick = true;
+    event.preventDefault();
+    event.stopPropagation();
+    await this.handleBottomNav(event, "/tabs/my-salon");
+  }
+
+  cancelSalonToggle(): void {
+    this.suppressSalonToggleClick = false;
+  }
+
+  mySalonHref(): string {
+    const context = this.marketplace.salonModeContext();
+    const primary = this.marketplace.primarySalon();
+    const tenantId = context?.tenantId || primary?.tenantId;
+    const branchId = context?.branchId || primary?.branchId;
+    return tenantId && branchId ? `/my-salon/${encodeURIComponent(tenantId)}/${encodeURIComponent(branchId)}` : "/tabs/my-salon";
+  }
+
+  onSalonTabSelect(event: Event): void {
+    event.preventDefault();
+    event.stopPropagation();
+  }
+
+  async exitSalonMode(): Promise<void> {
+    if (!(await this.confirmLeaveSalonMode())) return;
+    this.marketplace.exitSalonMode();
+    this.closeMenu();
+    void this.router.navigateByUrl("/tabs/home");
+  }
+
+  private confirmLeaveSalonMode(): Promise<boolean> {
+    return this.confirmSalonMode("Exit My Salon mode?", "Go back to the customer app?", "Exit");
+  }
+
+  private async confirmSalonMode(header: string, message: string, confirmText: string): Promise<boolean> {
+    // If a previous confirm dialog is still animating out, its ghost overlay
+    // swallows the first tap on the new dialog (classic Ionic double-tap).
+    const top = await this.alerts.getTop();
+    if (top) await top.dismiss().catch(() => undefined);
+    const alert = await this.alerts.create({
+      header,
+      message,
+      cssClass: "aura-alert",
+      buttons: [
+        { text: "Cancel", role: "cancel" },
+        { text: confirmText, role: "confirm" }
+      ]
+    });
+    await alert.present();
+    const result = await alert.onDidDismiss();
+    return result.role === "confirm";
+  }
+
+  unlock() {
+    void this.auth.verifyBiometricUnlock().catch(() => undefined);
+  }
+
+  logout() {
+    void this.auth.logout().catch(() => undefined);
+  }
+
+  toggleMenu() {
+    this.menuOpen.update((open) => !open);
+  }
+
+  closeMenu() {
+    this.menuOpen.set(false);
+  }
+
+  logoutAndClose() {
+    this.closeMenu();
+    this.logout();
+  }
+
+  customerName(): string {
+    const customer = this.auth.customer();
+    return customer?.firstName || customer?.name || customer?.email || "Aura member";
+  }
+
+  customerInitial(): string {
+    return this.customerName().trim().charAt(0).toUpperCase() || "A";
+  }
+
+  customerTierLabel(): string {
+    const customer = this.auth.customer();
+    return String(customer?.membershipLabel || "Member");
+  }
+
+  customerPointsLabel(): string {
+    return `${Number(this.auth.customer()?.loyaltyPoints || 0)} pts`;
+  }
+
+  private readLocationLabel(): string {
+    try {
+      const label = (localStorage.getItem("aura_customer_area_label") || "").trim();
+      const hasLocation = !!localStorage.getItem("aura_customer_location");
+      return hasLocation && label && !/^(near me|near you|current location|choose location)$/i.test(label) ? label : "Choose location";
+    } catch {
+      return "Choose location";
+    }
+  }
+}
+

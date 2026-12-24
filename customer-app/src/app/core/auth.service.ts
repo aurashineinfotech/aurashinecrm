@@ -1,0 +1,875 @@
+import { Injectable, computed, signal } from "@angular/core";
+import { User } from "firebase/auth";
+import { firstValueFrom } from "rxjs";
+import { AuthSession, CustomerDeviceInfo, CustomerDeviceSession, CustomerProfile, OtpRequestResponse } from "./api.types";
+import { SESSION_EXPIRED_EVENT, SESSION_REFRESHED_EVENT } from "./auth.interceptor";
+import { CustomerApiService } from "./customer-api.service";
+import { FirebaseCustomerAuthService } from "./firebase-customer-auth.service";
+import { environment } from "../../environments/environment";
+
+const ACCESS_TOKEN_KEY = "auraCustomerAccessToken";
+const REFRESH_TOKEN_KEY = "auraCustomerRefreshToken";
+const API_ORIGIN_KEY = "auraCustomerApiOrigin";
+const DEVICE_ID_KEY = "auraCustomerDeviceId";
+const BIOMETRIC_ENABLED_KEY = "auraCustomerBiometricEnabled";
+const BIOMETRIC_CREDENTIAL_KEY = "auraCustomerBiometricCredentialId";
+const LAST_ROUTE_KEY = "auraCustomerLastRoute";
+const SALON_MODE_KEY = "aura_salon_mode";
+const SALON_MODE_CONTEXT_KEY = "aura_salon_mode_context";
+const PROFILE_CACHE_KEY = "auraCustomerProfileCache";
+const PROFILE_CACHE_TTL_MS = 60_000;
+const DEVICES_CACHE_KEY = "auraCustomerDevicesCache";
+const DEVICES_CACHE_TTL_MS = 30_000;
+
+@Injectable({ providedIn: "root" })
+export class AuthService {
+  readonly loading = signal(false);
+  readonly error = signal("");
+  readonly customer = signal<CustomerProfile | null>(null);
+  readonly otpRequest = signal<OtpRequestResponse | null>(null);
+  readonly emailCodeRequest = signal<OtpRequestResponse | null>(null);
+  readonly otpPhone = signal("");
+  readonly codeEmail = signal("");
+  readonly devices = signal<CustomerDeviceSession[]>([]);
+  readonly biometricEnabled = signal(this.readFlag(BIOMETRIC_ENABLED_KEY));
+  readonly biometricLocked = signal(this.readFlag(BIOMETRIC_ENABLED_KEY) && !!this.readToken(ACCESS_TOKEN_KEY));
+  readonly isAuthenticated = computed(() => !!this.accessToken());
+  readonly accessToken = signal<string | null>(this.readToken(ACCESS_TOKEN_KEY));
+  readonly refreshToken = signal<string | null>(this.readToken(REFRESH_TOKEN_KEY));
+
+  constructor(private readonly api: CustomerApiService, private readonly firebaseAuth: FirebaseCustomerAuthService) {
+    this.ensureDeviceId();
+    this.clearSessionIfApiOriginChanged();
+    this.listenForSessionEvents();
+    if (this.accessToken() && !this.biometricLocked() && !this.isPublicAuthRoute()) void this.loadMe();
+  }
+
+  private listenForSessionEvents() {
+    if (typeof window === "undefined") return;
+    // The HTTP interceptor rotates/expires tokens directly in localStorage (to avoid an
+    // HttpClient → AuthService dependency cycle). Mirror those changes into our signals.
+    window.addEventListener(SESSION_REFRESHED_EVENT, () => {
+      this.accessToken.set(this.readToken(ACCESS_TOKEN_KEY));
+      this.refreshToken.set(this.readToken(REFRESH_TOKEN_KEY));
+    });
+    window.addEventListener(SESSION_EXPIRED_EVENT, () => {
+      this.clearSession();
+      this.error.set("Your session expired. Please sign in again.");
+    });
+  }
+
+  firebaseConfigured(): boolean {
+    return this.firebaseAuth.isConfigured();
+  }
+
+  firebaseProjectId(): string {
+    return this.firebaseAuth.projectId();
+  }
+
+  profileComplete(profile = this.customer()): boolean {
+    if (!profile) return false;
+    return Boolean(profile.profileComplete)
+      || (!!String(profile.firstName || "").trim()
+        && !!String(profile.lastName || "").trim()
+        && !!String(profile.email || "").trim()
+        && !!String(profile.phone || "").trim());
+  }
+
+  async signInWithGoogle(): Promise<void> {
+    this.loading.set(true);
+    this.error.set("");
+    try {
+      await this.firebaseAuth.signInWithGoogle();
+    } catch (error) {
+      console.error("[AuthService] Unable to sign in with Google", error);
+      this.error.set(this.firebaseAuth.friendlyMessage(error, "Unable to sign in with Google"));
+      throw error;
+    } finally {
+      this.loading.set(false);
+    }
+  }
+
+  async handleGoogleRedirect(): Promise<AuthSession | null> {
+    return this.runFirebaseAuth("Unable to complete Google sign-in", async () => {
+      const user = await this.firebaseAuth.getGoogleRedirectResult();
+      return user ? this.exchangeFirebaseUser(user, "google") : null;
+    });
+  }
+
+  async signInWithApple(): Promise<AuthSession> {
+    return this.runFirebaseAuth("Unable to sign in with Apple", async () => {
+      const user = await this.firebaseAuth.signInWithApple();
+      return this.exchangeFirebaseUser(user, "apple");
+    });
+  }
+
+  async signInWithFacebook(): Promise<void> {
+    this.loading.set(true);
+    this.error.set("");
+    try {
+      await this.firebaseAuth.signInWithFacebook();
+    } catch (error) {
+      console.error("[AuthService] Unable to sign in with Facebook", error);
+      this.error.set(this.firebaseAuth.friendlyMessage(error, "Unable to sign in with Facebook"));
+      throw error;
+    } finally {
+      this.loading.set(false);
+    }
+  }
+
+  async handleFacebookRedirect(): Promise<AuthSession | null> {
+    this.loading.set(true);
+    this.error.set("");
+    try {
+      const user = await this.firebaseAuth.getFacebookRedirectResult();
+      if (!user) return null;
+      const session = await this.exchangeFirebaseUser(user, "facebook");
+      return session;
+    } catch (error) {
+      console.error("[AuthService] Facebook redirect result error", error);
+      this.error.set(this.firebaseAuth.friendlyMessage(error, "Unable to complete Facebook sign-in"));
+      throw error;
+    } finally {
+      this.loading.set(false);
+    }
+  }
+
+  async signInWithEmail(email: string, password: string): Promise<AuthSession> {
+    return this.runFirebaseAuth("Unable to sign in with email", async () => {
+      const user = await this.firebaseAuth.signInWithEmail(email.trim(), password);
+      return this.exchangeFirebaseUser(user, "password");
+    });
+  }
+
+  async createWithEmail(email: string, password: string, name = ""): Promise<AuthSession> {
+    return this.runFirebaseAuth("Unable to create customer account", async () => {
+      let user = await this.firebaseAuth.createWithEmail(email.trim(), password);
+      user = await this.firebaseAuth.updateDisplayName(user, name);
+      return this.exchangeFirebaseUser(user, "password");
+    });
+  }
+
+  async requestFirebasePhoneOtp(phone: string, recaptchaContainerId: string): Promise<void> {
+    this.loading.set(true);
+    this.error.set("");
+    try {
+      await this.firebaseAuth.sendPhoneOtp(phone.trim(), recaptchaContainerId);
+      this.otpPhone.set(phone.trim());
+      this.otpRequest.set(null);
+    } catch (error) {
+      this.error.set(this.firebaseAuth.friendlyMessage(error, "Unable to send OTP"));
+      throw error;
+    } finally {
+      this.loading.set(false);
+    }
+  }
+
+  async verifyFirebasePhoneOtp(otp: string): Promise<AuthSession> {
+    const cleanOtp = otp.trim();
+    if (!/^\d{6}$/.test(cleanOtp)) {
+      this.error.set("Enter the 6-digit OTP.");
+      throw new Error("Enter the 6-digit OTP.");
+    }
+    return this.runFirebaseAuth("Unable to verify OTP", async () => {
+      const user = await this.firebaseAuth.verifyPhoneOtp(cleanOtp);
+      return this.exchangeFirebaseUser(user, "phone");
+    });
+  }
+
+  async requestOtp(phone: string, channel: "sms" | "whatsapp" = "sms"): Promise<OtpRequestResponse> {
+    this.loading.set(true);
+    this.error.set("");
+    try {
+      const response = await firstValueFrom(this.api.requestOtp(phone.trim(), channel));
+      this.otpRequest.set(response);
+      this.otpPhone.set(phone.trim());
+      return response;
+    } catch (error) {
+      this.error.set(this.message(error, "Unable to request OTP"));
+      throw error;
+    } finally {
+      this.loading.set(false);
+    }
+  }
+
+  async requestEmailCode(email: string): Promise<OtpRequestResponse> {
+    this.loading.set(true);
+    this.error.set("");
+    try {
+      const response = await firstValueFrom(this.api.requestEmailCode(email.trim()));
+      this.emailCodeRequest.set(response);
+      this.codeEmail.set(email.trim());
+      return response;
+    } catch (error) {
+      this.error.set(this.message(error, "Unable to send verification code"));
+      throw error;
+    } finally {
+      this.loading.set(false);
+    }
+  }
+
+  async verifyEmailCode(email: string, code: string, name = ""): Promise<AuthSession> {
+    const cleanCode = code.trim();
+    if (!/^\d{6}$/.test(cleanCode)) {
+      this.error.set("Enter the 6-digit verification code.");
+      throw new Error("Enter the 6-digit verification code.");
+    }
+    this.loading.set(true);
+    this.error.set("");
+    try {
+      const response = await firstValueFrom(this.api.verifyEmailCode(email.trim(), cleanCode, name.trim(), this.deviceInfo()));
+      this.saveSession(response);
+      const profile = await this.loadMe();
+      return { ...response, customer: profile };
+    } catch (error) {
+      this.error.set(this.message(error, "Unable to verify email code"));
+      throw error;
+    } finally {
+      this.loading.set(false);
+    }
+  }
+
+  async verifyOtp(phone: string, otp: string): Promise<AuthSession> {
+    const cleanOtp = otp.trim();
+    if (!/^\d{6}$/.test(cleanOtp)) {
+      this.error.set("Enter the 6-digit OTP.");
+      throw new Error("Enter the 6-digit OTP.");
+    }
+    this.loading.set(true);
+    this.error.set("");
+    try {
+      const response = await firstValueFrom(this.api.verifyOtp(phone.trim(), cleanOtp, this.deviceInfo()));
+      this.saveSession(response);
+      const profile = await this.loadMe();
+      return { ...response, customer: profile };
+    } catch (error) {
+      this.error.set(this.message(error, "Unable to verify OTP"));
+      throw error;
+    } finally {
+      this.loading.set(false);
+    }
+  }
+
+  async loadMe(force = false): Promise<CustomerProfile> {
+    if (!force) {
+      const cached = this.readProfileCache();
+      if (cached) {
+        this.customer.set({ ...cached, isLoggedIn: true });
+        return this.customer() as CustomerProfile;
+      }
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        const stale = this.readStaleProfile();
+        if (stale) {
+          this.customer.set({ ...stale, isLoggedIn: true });
+          return this.customer() as CustomerProfile;
+        }
+      }
+    }
+    this.loading.set(true);
+    this.error.set("");
+    try {
+      const profile = await firstValueFrom(this.api.getMe());
+      this.writeProfileCache(profile);
+      this.customer.set({ ...profile, isLoggedIn: true });
+      return this.customer() as CustomerProfile;
+    } catch (error) {
+      const stale = this.readStaleProfile();
+      if (stale) {
+        this.customer.set({ ...stale, isLoggedIn: true });
+        return this.customer() as CustomerProfile;
+      }
+      const message = this.message(error, "Unable to load customer profile");
+      this.error.set(message);
+      throw error;
+    } finally {
+      this.loading.set(false);
+    }
+  }
+
+  private readProfileCache(): CustomerProfile | null {
+    try {
+      const raw = localStorage.getItem(PROFILE_CACHE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as { at?: number; profile?: CustomerProfile };
+      if (!parsed || typeof parsed.at !== "number" || !parsed.profile) return null;
+      if (Date.now() - parsed.at > PROFILE_CACHE_TTL_MS) return null;
+      return parsed.profile;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Offline fallback: returns the stored profile ignoring TTL. */
+  private readStaleProfile(): CustomerProfile | null {
+    try {
+      const raw = localStorage.getItem(PROFILE_CACHE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as { profile?: CustomerProfile };
+      return parsed?.profile ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  private writeProfileCache(profile: CustomerProfile): void {
+    try {
+      localStorage.setItem(PROFILE_CACHE_KEY, JSON.stringify({ at: Date.now(), profile }));
+    } catch {
+      // storage unavailable — cache is best-effort only.
+    }
+  }
+
+  private clearProfileCache(): void {
+    try {
+      localStorage.removeItem(PROFILE_CACHE_KEY);
+    } catch {
+      // storage unavailable.
+    }
+  }
+
+  async updateMe(payload: Partial<CustomerProfile>): Promise<CustomerProfile> {
+    this.loading.set(true);
+    this.error.set("");
+    try {
+      const profile = await firstValueFrom(this.api.updateMe(payload));
+      this.writeProfileCache(profile);
+      this.customer.set({ ...profile, profileComplete: this.profileComplete(profile), isLoggedIn: true });
+      return this.customer() as CustomerProfile;
+    } catch (error) {
+      this.error.set(this.message(error, "Unable to update customer profile"));
+      throw error;
+    } finally {
+      this.loading.set(false);
+    }
+  }
+
+  async requestProfileEmailCode(email: string): Promise<OtpRequestResponse> {
+    this.loading.set(true);
+    this.error.set("");
+    try {
+      return await firstValueFrom(this.api.requestProfileEmailCode(email.trim()));
+    } catch (error) {
+      this.error.set(this.message(error, "Unable to send email verification code"));
+      throw error;
+    } finally {
+      this.loading.set(false);
+    }
+  }
+
+  async verifyProfileEmailCode(email: string, code: string): Promise<CustomerProfile> {
+    const cleanCode = code.trim();
+    if (!/^\d{6}$/.test(cleanCode)) {
+      this.error.set("Enter the 6-digit verification code.");
+      throw new Error("Enter the 6-digit verification code.");
+    }
+    this.loading.set(true);
+    this.error.set("");
+    try {
+      const profile = await firstValueFrom(this.api.verifyProfileEmailCode(email.trim(), cleanCode));
+      this.writeProfileCache(profile);
+      this.customer.set({ ...profile, isLoggedIn: true });
+      return this.customer() as CustomerProfile;
+    } catch (error) {
+      this.error.set(this.message(error, "Unable to verify email code"));
+      throw error;
+    } finally {
+      this.loading.set(false);
+    }
+  }
+
+  async requestProfilePhoneOtp(phone: string, channel: "sms" | "whatsapp" = "sms"): Promise<OtpRequestResponse> {
+    this.loading.set(true);
+    this.error.set("");
+    try {
+      return await firstValueFrom(this.api.requestProfilePhoneOtp(phone.trim(), channel));
+    } catch (error) {
+      this.error.set(this.message(error, "Unable to send mobile OTP"));
+      throw error;
+    } finally {
+      this.loading.set(false);
+    }
+  }
+
+  async verifyProfilePhoneOtp(phone: string, otp: string): Promise<CustomerProfile> {
+    const cleanOtp = otp.trim();
+    if (!/^\d{6}$/.test(cleanOtp)) {
+      this.error.set("Enter the 6-digit OTP.");
+      throw new Error("Enter the 6-digit OTP.");
+    }
+    this.loading.set(true);
+    this.error.set("");
+    try {
+      const profile = await firstValueFrom(this.api.verifyProfilePhoneOtp(phone.trim(), cleanOtp));
+      this.writeProfileCache(profile);
+      this.customer.set({ ...profile, isLoggedIn: true });
+      return this.customer() as CustomerProfile;
+    } catch (error) {
+      this.error.set(this.message(error, "Unable to verify mobile OTP"));
+      throw error;
+    } finally {
+      this.loading.set(false);
+    }
+  }
+
+  async changePassword(currentPassword: string, newPassword: string): Promise<void> {
+    this.loading.set(true);
+    this.error.set("");
+    try {
+      await this.firebaseAuth.changePassword(currentPassword, newPassword);
+    } catch (error) {
+      this.error.set(this.firebaseAuth.friendlyMessage(error, "Unable to change password"));
+      throw error;
+    } finally {
+      this.loading.set(false);
+    }
+  }
+
+  async changePasswordWithPhoneOtp(phone: string, otp: string, newPassword: string): Promise<void> {
+    const cleanOtp = otp.trim();
+    if (!/^\d{6}$/.test(cleanOtp)) {
+      this.error.set("Enter the 6-digit OTP.");
+      throw new Error("Enter the 6-digit OTP.");
+    }
+    this.loading.set(true);
+    this.error.set("");
+    try {
+      const profile = await firstValueFrom(this.api.verifyProfilePhoneOtp(phone.trim(), cleanOtp));
+      this.writeProfileCache(profile);
+      this.customer.set({ ...profile, isLoggedIn: true });
+      await this.firebaseAuth.updatePasswordAfterVerification(newPassword);
+    } catch (error) {
+      this.error.set(this.firebaseAuth.friendlyMessage(error, this.message(error, "Unable to change password with mobile OTP")));
+      throw error;
+    } finally {
+      this.loading.set(false);
+    }
+  }
+
+  async sendPasswordReset(email: string): Promise<void> {
+    this.loading.set(true);
+    this.error.set("");
+    try {
+      await this.firebaseAuth.sendPasswordReset(email);
+    } catch (error) {
+      this.error.set(this.firebaseAuth.friendlyMessage(error, "Unable to send password reset email"));
+      throw error;
+    } finally {
+      this.loading.set(false);
+    }
+  }
+
+  async deleteAccount(currentPassword = ""): Promise<void> {
+    this.loading.set(true);
+    this.error.set("");
+    try {
+      if (this.firebaseConfigured()) await this.firebaseAuth.deleteCurrentUser(currentPassword);
+      await firstValueFrom(this.api.deleteMe());
+      this.clearSession();
+    } catch (error) {
+      this.error.set(this.firebaseAuth.friendlyMessage(error, this.message(error, "Unable to delete account")));
+      throw error;
+    } finally {
+      this.loading.set(false);
+    }
+  }
+
+  async logout(): Promise<void> {
+    this.loading.set(true);
+    this.error.set("");
+    try {
+      await firstValueFrom(this.api.unregisterPushDevice(this.deviceInfo().deviceId)).catch(() => undefined);
+      await firstValueFrom(this.api.logout());
+      await this.firebaseAuth.logout();
+    } catch (error) {
+      this.error.set(this.message(error, "Unable to logout from server"));
+      throw error;
+    } finally {
+      this.clearSession();
+      this.loading.set(false);
+    }
+  }
+
+  async demoLogin(): Promise<AuthSession> {
+    this.loading.set(true);
+    this.error.set("");
+    try {
+      const response = await firstValueFrom(this.api.demoLogin(this.deviceInfo()));
+      this.saveSession(response);
+      const profile = await this.loadMe();
+      return { ...response, customer: profile };
+    } catch (error) {
+      this.error.set(this.message(error, "Unable to log in with demo account"));
+      throw error;
+    } finally {
+      this.loading.set(false);
+    }
+  }
+
+  getAccessToken(): string | null {
+    return this.readToken(ACCESS_TOKEN_KEY) || this.accessToken();
+  }
+
+  getRefreshToken(): string | null {
+    return this.refreshToken();
+  }
+
+  async refreshSession(): Promise<AuthSession> {
+    const refreshToken = this.readToken(REFRESH_TOKEN_KEY) || this.refreshToken();
+    if (!refreshToken) throw new Error("Your session expired. Please sign in again.");
+    const session = await firstValueFrom(this.api.refreshCustomerSession(refreshToken, this.deviceInfo()));
+    this.saveSession(session);
+    return session;
+  }
+
+  clearExpiredSession() {
+    this.error.set("We could not refresh this secure session. Please try again.");
+  }
+
+  biometricSupported(): boolean {
+    return this.firebaseAuth.biometricSupported();
+  }
+
+  async setBiometricEnabled(enabled: boolean): Promise<void> {
+    this.error.set("");
+    if (!enabled) {
+      localStorage.removeItem(BIOMETRIC_ENABLED_KEY);
+      localStorage.removeItem(BIOMETRIC_CREDENTIAL_KEY);
+      this.biometricEnabled.set(false);
+      this.biometricLocked.set(false);
+      return;
+    }
+    if (!this.biometricSupported()) {
+      this.error.set("Biometric login is not supported on this device.");
+      throw new Error("Biometric login is not supported on this device.");
+    }
+    await this.registerBiometricCredential();
+    localStorage.setItem(BIOMETRIC_ENABLED_KEY, "true");
+    this.biometricEnabled.set(true);
+    this.biometricLocked.set(false);
+  }
+
+  async verifyBiometricUnlock(): Promise<void> {
+    if (!this.biometricEnabled()) {
+      this.biometricLocked.set(false);
+      return;
+    }
+    const credentialId = this.readToken(BIOMETRIC_CREDENTIAL_KEY);
+    if (!credentialId || !this.biometricSupported()) {
+      this.biometricLocked.set(false);
+      this.biometricEnabled.set(false);
+      localStorage.removeItem(BIOMETRIC_ENABLED_KEY);
+      return;
+    }
+    this.loading.set(true);
+    this.error.set("");
+    try {
+      await navigator.credentials.get({
+        publicKey: {
+          challenge: this.randomChallenge(),
+          timeout: 60000,
+          userVerification: "required",
+          allowCredentials: [{
+            id: this.base64UrlToArrayBuffer(credentialId),
+            type: "public-key",
+            transports: ["internal"]
+          }]
+        }
+      });
+      this.biometricLocked.set(false);
+      if (!this.customer()) await this.loadMe();
+    } catch (error) {
+      this.error.set("Biometric verification was cancelled or failed.");
+      throw error;
+    } finally {
+      this.loading.set(false);
+    }
+  }
+
+  async loadDevices(force = false): Promise<CustomerDeviceSession[]> {
+    if (!force) {
+      const cached = this.readDevicesCache();
+      if (cached) {
+        this.devices.set(cached);
+        return cached;
+      }
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        const stale = this.readStaleDevices();
+        if (stale) {
+          this.devices.set(stale);
+          return stale;
+        }
+      }
+    }
+    this.loading.set(true);
+    this.error.set("");
+    try {
+      const rows = await firstValueFrom(this.api.listDevices());
+      this.writeDevicesCache(rows);
+      this.devices.set(rows);
+      return rows;
+    } catch (error) {
+      const stale = this.readStaleDevices();
+      if (stale) {
+        this.devices.set(stale);
+        return stale;
+      }
+      this.error.set(this.message(error, "Unable to load active devices"));
+      throw error;
+    } finally {
+      this.loading.set(false);
+    }
+  }
+
+  private readDevicesCache(): CustomerDeviceSession[] | null {
+    try {
+      const raw = localStorage.getItem(DEVICES_CACHE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as { at?: number; devices?: CustomerDeviceSession[] };
+      if (!parsed || typeof parsed.at !== "number" || !Array.isArray(parsed.devices)) return null;
+      if (Date.now() - parsed.at > DEVICES_CACHE_TTL_MS) return null;
+      return parsed.devices;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Offline fallback: returns the stored devices ignoring TTL. */
+  private readStaleDevices(): CustomerDeviceSession[] | null {
+    try {
+      const raw = localStorage.getItem(DEVICES_CACHE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as { devices?: CustomerDeviceSession[] };
+      return Array.isArray(parsed?.devices) ? parsed.devices : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private writeDevicesCache(devices: CustomerDeviceSession[]): void {
+    try {
+      localStorage.setItem(DEVICES_CACHE_KEY, JSON.stringify({ at: Date.now(), devices }));
+    } catch {
+      // storage unavailable — cache is best-effort only.
+    }
+  }
+
+  private clearDevicesCache(): void {
+    try {
+      localStorage.removeItem(DEVICES_CACHE_KEY);
+    } catch {
+      // storage unavailable.
+    }
+  }
+
+  async logoutDevice(sessionId: string): Promise<void> {
+    this.loading.set(true);
+    this.error.set("");
+    try {
+      await firstValueFrom(this.api.logoutDevice(sessionId));
+      this.devices.update((rows) => rows.filter((row) => row.id !== sessionId));
+      this.clearDevicesCache();
+    } catch (error) {
+      this.error.set(this.message(error, "Unable to logout this device"));
+      throw error;
+    } finally {
+      this.loading.set(false);
+    }
+  }
+
+  async logoutAllDevices(): Promise<void> {
+    this.loading.set(true);
+    this.error.set("");
+    try {
+      await firstValueFrom(this.api.logoutAllDevices());
+      this.clearDevicesCache();
+      await this.firebaseAuth.logout();
+    } catch (error) {
+      this.error.set(this.message(error, "Unable to logout all devices"));
+      throw error;
+    } finally {
+      this.clearSession();
+      this.loading.set(false);
+    }
+  }
+
+  deviceInfo(): CustomerDeviceInfo {
+    const userAgent = typeof navigator === "undefined" ? "" : navigator.userAgent;
+    const platform = typeof navigator === "undefined" ? "web" : navigator.platform || "web";
+    return {
+      deviceId: this.ensureDeviceId(),
+      deviceName: this.deviceName(platform, userAgent),
+      platform,
+      userAgent
+    };
+  }
+
+  private saveSession(session: AuthSession) {
+    localStorage.setItem(ACCESS_TOKEN_KEY, session.accessToken);
+    if (session.refreshToken) localStorage.setItem(REFRESH_TOKEN_KEY, session.refreshToken);
+    localStorage.setItem(API_ORIGIN_KEY, this.apiOrigin());
+    this.accessToken.set(session.accessToken);
+    if (session.refreshToken) this.refreshToken.set(session.refreshToken);
+    this.customer.set({ ...session.customer, isLoggedIn: true });
+    this.biometricLocked.set(false);
+  }
+
+  private async exchangeFirebaseUser(user: User, provider: "google" | "apple" | "facebook" | "phone" | "password"): Promise<AuthSession> {
+    const idToken = await this.firebaseAuth.idTokenFor(user);
+    const response = await firstValueFrom(this.api.exchangeFirebaseToken({ idToken, provider, device: this.deviceInfo() }));
+    this.saveSession(response);
+    const profile = await this.loadMe();
+    return { ...response, customer: profile };
+  }
+
+  private async runFirebaseAuth<T>(fallback: string, action: () => Promise<T>): Promise<T> {
+    this.loading.set(true);
+    this.error.set("");
+    try {
+      return await action();
+    } catch (error) {
+      console.error(`[AuthService] ${fallback}`, error);
+      this.error.set(this.firebaseAuth.friendlyMessage(error, fallback));
+      throw error;
+    } finally {
+      this.loading.set(false);
+    }
+  }
+
+  private clearSession() {
+    localStorage.removeItem(ACCESS_TOKEN_KEY);
+    localStorage.removeItem(REFRESH_TOKEN_KEY);
+    localStorage.removeItem(API_ORIGIN_KEY);
+    localStorage.removeItem(LAST_ROUTE_KEY);
+    localStorage.removeItem(SALON_MODE_KEY);
+    localStorage.removeItem(SALON_MODE_CONTEXT_KEY);
+    this.clearProfileCache();
+    this.clearDevicesCache();
+    this.accessToken.set(null);
+    this.refreshToken.set(null);
+    this.customer.set(null);
+    this.otpRequest.set(null);
+    this.emailCodeRequest.set(null);
+    this.otpPhone.set("");
+    this.codeEmail.set("");
+    this.devices.set([]);
+    this.biometricLocked.set(false);
+  }
+
+  private clearSessionIfApiOriginChanged() {
+    const current = this.apiOrigin();
+    const stored = localStorage.getItem(API_ORIGIN_KEY);
+    if (!this.readToken(ACCESS_TOKEN_KEY) && !this.readToken(REFRESH_TOKEN_KEY)) return;
+    if (stored === current) return;
+    this.clearSession();
+  }
+
+  private apiOrigin(): string {
+    try {
+      return new URL(environment.apiBaseUrl, window.location.origin).origin;
+    } catch {
+      return environment.apiBaseUrl;
+    }
+  }
+
+  private isPublicAuthRoute(): boolean {
+    if (typeof window === "undefined") return false;
+    return /^\/(login|signup|verify-otp)(?:\/|$)/.test(window.location.pathname);
+  }
+
+  private readToken(key: string): string | null {
+    try {
+      return localStorage.getItem(key);
+    } catch {
+      return null;
+    }
+  }
+
+  private readFlag(key: string): boolean {
+    try {
+      return localStorage.getItem(key) === "true";
+    } catch {
+      return false;
+    }
+  }
+
+  private ensureDeviceId(): string {
+    const existing = this.readToken(DEVICE_ID_KEY);
+    if (existing) return existing;
+    const id = typeof crypto !== "undefined" && "randomUUID" in crypto ? crypto.randomUUID() : `device-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    localStorage.setItem(DEVICE_ID_KEY, id);
+    return id;
+  }
+
+  private deviceName(platform: string, userAgent: string): string {
+    if (/iphone|ipad/i.test(userAgent)) return "iOS device";
+    if (/android/i.test(userAgent)) return "Android device";
+    if (/windows/i.test(userAgent)) return "Windows browser";
+    if (/mac/i.test(platform)) return "Mac browser";
+    return "Web browser";
+  }
+
+  private async registerBiometricCredential(): Promise<void> {
+    const profile = this.customer();
+    const credential = await navigator.credentials.create({
+      publicKey: {
+        challenge: this.randomChallenge(),
+        rp: { name: "Aura Shine" },
+        user: {
+          id: new TextEncoder().encode(profile?.id || this.ensureDeviceId()),
+          name: profile?.email || profile?.phone || "Aura customer",
+          displayName: profile?.name || "Aura customer"
+        },
+        pubKeyCredParams: [{ type: "public-key", alg: -7 }, { type: "public-key", alg: -257 }],
+        timeout: 60000,
+        authenticatorSelection: {
+          authenticatorAttachment: "platform",
+          residentKey: "preferred",
+          userVerification: "required"
+        },
+        attestation: "none"
+      }
+    }) as PublicKeyCredential | null;
+    if (!credential) throw new Error("Biometric setup was cancelled.");
+    localStorage.setItem(BIOMETRIC_CREDENTIAL_KEY, this.arrayBufferToBase64Url(credential.rawId));
+  }
+
+  private randomChallenge(): Uint8Array {
+    const challenge = new Uint8Array(32);
+    crypto.getRandomValues(challenge);
+    return challenge;
+  }
+
+  private arrayBufferToBase64Url(buffer: ArrayBuffer): string {
+    const bytes = new Uint8Array(buffer);
+    let value = "";
+    bytes.forEach((byte) => value += String.fromCharCode(byte));
+    return btoa(value).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+
+  private base64UrlToArrayBuffer(value: string): ArrayBuffer {
+    const padded = value.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(value.length / 4) * 4, "=");
+    const binary = atob(padded);
+    const bytes = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+    return bytes.buffer;
+  }
+
+  private message(error: unknown, fallback: string): string {
+    const candidate = error as {
+      message?: unknown;
+      error?: {
+        message?: unknown;
+        error?: string | { message?: unknown };
+      };
+    };
+    const apiError = candidate?.error?.error;
+    if (typeof apiError === "string") return apiError;
+    if (apiError && typeof apiError === "object" && "message" in apiError) return String(apiError.message || fallback);
+    if (candidate?.error?.message) return String(candidate.error.message);
+    if (error instanceof Error) {
+      return error.message.startsWith("Http failure response") || error.message.includes("Unknown Error") ? fallback : error.message || fallback;
+    }
+    if (typeof error === "object" && error && "message" in error) return String((error as { message?: unknown }).message || fallback);
+    return fallback;
+  }
+}

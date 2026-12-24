@@ -1,0 +1,39 @@
+# Aura
+
+> Aura is a salon and med spa CRM, POS, appointment, billing, client management and business management platform.
+
+## Main Pages
+
+- [Home](https://aurashinecrm.com/)
+- [Features](https://aurashinecrm.com/features)
+- [Pricing](https://aurashinecrm.com/pricing)
+- [Demo](https://aurashinecrm.com/demo)
+- [Contact](https://aurashinecrm.com/contact)
+- [FAQ](https://aurashinecrm.com/faq)
+
+## Product Areas
+
+- [Appointments](https://aurashinecrm.com/features/appointments)
+- [Billing and POS](https://aurashinecrm.com/features/billing)
+- [Client CRM](https://aurashinecrm.com/features/client-crm)
+- [Inventory](https://aurashinecrm.com/features/inventory)
+- [Marketing AI](https://aurashinecrm.com/features/marketing-ai)
+- [Staff Management](https://aurashinecrm.com/features/staff-management)
+
+## Business Pages
+
+- [Salon POS Software](https://aurashinecrm.com/salon-pos-software)
+- [Salon CRM Software](https://aurashinecrm.com/salon-crm-software)
+- [Salon Management Software](https://aurashinecrm.com/salon-management-software)
+- [Spa Management Software](https://aurashinecrm.com/spa-management-software)
+
+## Resources
+
+- [Blog](https://aurashinecrm.com/blog)
+- [Resources](https://aurashinecrm.com/resources)
+- [Use Cases](https://aurashinecrm.com/use-cases)
+- [Glossary](https://aurashinecrm.com/glossary)
+
+## About Aura
+
+Aura helps salons and med spas manage appointments, customers, billing, payments, inventory, staff and business operations.
